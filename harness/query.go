@@ -415,7 +415,7 @@ func (l *loop) run() {
 
 		// Non-destructive proactive compaction (MicroCompact → AutoCompact).
 		if l.in.Compactor != nil {
-			l.messages = l.in.Compactor.Pre(l.ctx, l.messages, l.lastInputTokens)
+			l.messages = l.in.Compactor.Pre(l.compactCtx(schemas), l.messages, l.lastInputTokens)
 			l.recordNewBoundary()
 		}
 
@@ -432,7 +432,7 @@ func (l *loop) run() {
 			// Reactive recovery from prompt-too-long: one forced AutoCompact, then retry.
 			if l.in.Compactor != nil && l.in.Compactor.IsOverflow(streamErr) && !l.hasAttemptedReactiveCompact {
 				l.hasAttemptedReactiveCompact = true
-				if msgs, ok := l.in.Compactor.Reactive(l.ctx, l.messages); ok {
+				if msgs, ok := l.in.Compactor.Reactive(l.compactCtx(schemas), l.messages); ok {
 					l.messages = msgs
 					l.recordNewBoundary()
 					l.lastContinue = ContinueReactiveCompactRetry
@@ -547,7 +547,6 @@ func (l *loop) run() {
 				return
 			}
 			if l.beginSettlement(ReasonTimeout, &schemas) {
-				l.toolCtx = l.ctx // wrap-up tools run live, bounded only by settleMaxTurns
 				l.lastContinue = ContinueNextTurn
 				continue
 			}
@@ -591,6 +590,18 @@ func (l *loop) run() {
 	}
 }
 
+// compactCtx attaches the live request prefix (system prompt, dynamic boundary,
+// system reminder, and active tool schemas) to l.ctx so a summarizing Compactor
+// can match the parent turn's KV prompt-cache prefix instead of cold-prefilling.
+func (l *loop) compactCtx(schemas []llm.ToolSchema) context.Context {
+	return llm.WithPromptPrefix(l.ctx, llm.PromptPrefix{
+		System:          l.in.System,
+		DynamicBoundary: l.in.DynamicBoundary,
+		SystemReminder:  l.in.SystemReminder,
+		Tools:           schemas,
+	})
+}
+
 // settleMaxTurns is the wrap-up phase's own turn budget (default 2).
 func (l *loop) settleMaxTurns() int {
 	if l.in.Settlement != nil && l.in.Settlement.MaxTurns > 0 {
@@ -600,9 +611,9 @@ func (l *loop) settleMaxTurns() int {
 }
 
 // beginSettlement enters the wrap-up phase when configured: injects the caller's
-// prompt as a user turn and hides DisabledTools, so a budget-terminated run can
-// checkpoint its findings. Returns false when no settlement is configured (caller
-// then finishes immediately).
+// prompt as a user turn, restores toolCtx to the live parent ctx, and hides
+// DisabledTools, so a budget-terminated run can checkpoint its findings.
+// Returns false when no settlement is configured (caller then finishes immediately).
 func (l *loop) beginSettlement(reason TerminalReason, schemas *[]llm.ToolSchema) bool {
 	s := l.in.Settlement
 	if s == nil {
@@ -618,6 +629,10 @@ func (l *loop) beginSettlement(reason TerminalReason, schemas *[]llm.ToolSchema)
 	l.settling = true
 	l.settleReason = reason
 	l.settleTurn = 0
+	// Wrap-up tools run on the live parent ctx, bounded only by settleMaxTurns.
+	// Resetting here covers every settlement entry (mid-tool abort, turn-boundary
+	// MaxDuration expiry, and turn-boundary MaxTurns when MaxDuration is also set).
+	l.toolCtx = l.ctx
 	if len(s.DisabledTools) > 0 {
 		*schemas = filterToolSchemas(*schemas, s.DisabledTools)
 	}
