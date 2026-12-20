@@ -23,10 +23,20 @@ const summarySystemPrompt = "You are a helpful AI assistant tasked with summariz
 
 // ProviderSummarizer builds a Summarizer backed by an llm.Provider. It replays
 // the real conversation messages (not a rendered text transcript) followed by the
-// summary-request user message, with thinking disabled and output capped at
-// min(20000, maxOutputTokens). It retries transient stream failures
-// (MAX_COMPACT_STREAMING_RETRIES) and, if the summary request itself overflows,
-// drops the oldest API-round groups and retries (MAX_PTL_RETRIES).
+// summary-request user message, with output capped at min(20000, maxOutputTokens).
+//
+// When ctx carries an llm.PromptPrefix (attached by harness.Query), the primary
+// attempt reuses the parent turn's exact system prompt, dynamic boundary,
+// leading system reminder, tool schemas, and default thinking mode so
+// prefix-caching backends (Anthropic, vLLM/RadixAttention, OpenAI) serve the
+// replayed history from KV cache instead of cold-prefilling it. If that attempt
+// emits a tool call, returns no summary text, or still overflows after PTL head
+// truncation, it falls back cleanly to the minimal tool-free, thinking-disabled
+// summarySystemPrompt request.
+//
+// It retries transient stream failures (MAX_COMPACT_STREAMING_RETRIES) and, if
+// the summary request itself overflows, drops the oldest API-round groups and
+// retries (MAX_PTL_RETRIES).
 func ProviderSummarizer(p llm.Provider, maxOutputTokens int, nonStreaming bool) Summarizer {
 	maxOut := compactMaxOutputTokens
 	if maxOutputTokens > 0 && maxOutputTokens < maxOut {
@@ -34,49 +44,106 @@ func ProviderSummarizer(p llm.Provider, maxOutputTokens int, nonStreaming bool) 
 	}
 	return func(ctx context.Context, msgs []llm.Message) (string, error) {
 		work := pairForReplay(msgs)
-		var lastErr error
-		for attempt := 0; attempt <= maxPTLRetries; attempt++ {
-			raw, err := streamSummary(ctx, p, maxOut, work, nonStreaming)
-			if err == nil {
-				return formatCompactSummary(raw), nil
+		if prefix, ok := llm.PromptPrefixFromContext(ctx); ok {
+			raw, hasToolUse, err := summarizeWithRetries(ctx, p, maxOut, work, nonStreaming, prefix)
+			if err == nil && !hasToolUse {
+				if formatted := formatCompactSummary(raw); formatted != "" {
+					return formatted, nil
+				}
 			}
-			if !IsOverflow(err) {
+			// Only fall back to the tool-free summarySystemPrompt path when the
+			// prefix-preserving call produced no usable text (empty, analysis-only,
+			// or attempted a tool call) or still overflowed after head truncation.
+			// Surface context cancellation and non-overflow errors directly.
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if err != nil && !IsOverflow(err) {
 				return "", err
 			}
-			lastErr = err
-			truncated, ok := truncateHeadForPTLRetry(work)
-			if !ok {
-				break
-			}
-			work = truncated
 		}
-		return "", lastErr
+		raw, _, err := summarizeWithRetries(ctx, p, maxOut, work, nonStreaming, llm.PromptPrefix{})
+		if err != nil {
+			return "", err
+		}
+		return formatCompactSummary(raw), nil
 	}
+}
+
+func summarizeWithRetries(
+	ctx context.Context,
+	p llm.Provider,
+	maxOut int,
+	work []llm.Message,
+	nonStreaming bool,
+	prefix llm.PromptPrefix,
+) (string, bool, error) {
+	var lastErr error
+	for attempt := 0; attempt <= maxPTLRetries; attempt++ {
+		raw, hasToolUse, err := streamSummary(ctx, p, maxOut, work, nonStreaming, prefix)
+		if err == nil {
+			return raw, hasToolUse, nil
+		}
+		if !IsOverflow(err) {
+			return "", false, err
+		}
+		lastErr = err
+		truncated, ok := truncateHeadForPTLRetry(work)
+		if !ok {
+			break
+		}
+		work = truncated
+	}
+	return "", false, lastErr
 }
 
 // streamSummary issues one summary request (head + summary-request message),
 // retrying transient (non-overflow) stream failures. Overflow is returned
 // immediately so the caller can truncate and retry at a coarser granularity.
-func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.Message, nonStreaming bool) (string, error) {
-	reqMsgs := make([]llm.Message, 0, len(head)+1)
-	reqMsgs = append(reqMsgs, head...)
-	reqMsgs = append(reqMsgs, llm.UserText(compactPrompt))
-	req := llm.CompletionRequest{
-		System:    []string{summarySystemPrompt},
-		Messages:  reqMsgs,
-		MaxTokens: maxOut,
-		Thinking:  "disabled",
+func streamSummary(
+	ctx context.Context,
+	p llm.Provider,
+	maxOut int,
+	head []llm.Message,
+	nonStreaming bool,
+	prefix llm.PromptPrefix,
+) (string, bool, error) {
+	var req llm.CompletionRequest
+	if !prefix.Empty() {
+		reqMsgs := make([]llm.Message, 0, len(head)+2)
+		if prefix.SystemReminder != "" {
+			reqMsgs = append(reqMsgs, llm.UserText(prefix.SystemReminder))
+		}
+		reqMsgs = append(reqMsgs, head...)
+		reqMsgs = append(reqMsgs, llm.UserText(compactPrompt))
+		req = llm.CompletionRequest{
+			System:          prefix.System,
+			DynamicBoundary: prefix.DynamicBoundary,
+			Messages:        reqMsgs,
+			Tools:           prefix.Tools,
+			MaxTokens:       maxOut,
+		}
+	} else {
+		reqMsgs := make([]llm.Message, 0, len(head)+1)
+		reqMsgs = append(reqMsgs, head...)
+		reqMsgs = append(reqMsgs, llm.UserText(compactPrompt))
+		req = llm.CompletionRequest{
+			System:    []string{summarySystemPrompt},
+			Messages:  reqMsgs,
+			MaxTokens: maxOut,
+			Thinking:  "disabled",
+		}
 	}
 	var lastErr error
 	for range maxStreamingRetries {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		}
-		var text string
+		var msg llm.Message
 		var callErr error
 		if nonStreaming {
-			msg, _, _, err := p.Complete(ctx, req)
-			text, callErr = msg.Text(), err
+			m, _, _, err := p.Complete(ctx, req)
+			msg, callErr = m, err
 		} else {
 			acc := llm.NewAccumulator()
 			for ev, err := range p.Stream(ctx, req) {
@@ -87,18 +154,18 @@ func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.M
 				acc.Add(ev)
 			}
 			if callErr == nil {
-				text = acc.Message().Text()
+				msg = acc.Message()
 			}
 		}
 		if callErr == nil {
-			return text, nil
+			return msg.Text(), len(msg.ToolUses()) > 0, nil
 		}
 		if IsOverflow(callErr) {
-			return "", callErr // PTL — let the caller truncate, don't burn streaming retries
+			return "", false, callErr // PTL — let the caller truncate, don't burn streaming retries
 		}
 		lastErr = callErr // transient — retry
 	}
-	return "", lastErr
+	return "", false, lastErr
 }
 
 // pairForReplay drops dangling tool_use / tool_result blocks so the replayed head

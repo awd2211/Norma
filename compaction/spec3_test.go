@@ -262,3 +262,190 @@ func TestProviderSummarizerNonOverflowErrorSurfaces(t *testing.T) {
 		t.Fatalf("want %d stream attempts, got %d", maxStreamingRetries, len(p.reqs))
 	}
 }
+
+// scriptedSummaryProvider returns per-call event sequences and records every request.
+type scriptedSummaryProvider struct {
+	reqs   []llm.CompletionRequest
+	turns  [][]llm.StreamEvent
+	errors []error
+}
+
+func (p *scriptedSummaryProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	i := len(p.reqs)
+	p.reqs = append(p.reqs, req)
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if i < len(p.errors) && p.errors[i] != nil {
+			yield(llm.StreamEvent{}, p.errors[i])
+			return
+		}
+		if i < len(p.turns) {
+			for _, ev := range p.turns[i] {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (p *scriptedSummaryProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	acc := llm.NewAccumulator()
+	for ev, err := range p.Stream(ctx, req) {
+		if err != nil {
+			return llm.Message{}, "", llm.Usage{}, err
+		}
+		acc.Add(ev)
+	}
+	return acc.Message(), acc.StopReason, acc.Usage, nil
+}
+
+func TestProviderSummarizerPreservesPromptPrefix(t *testing.T) {
+	p := &captureProvider{reply: "<analysis>thinking</analysis><summary>CACHED</summary>"}
+	prefix := llm.PromptPrefix{
+		System:          []string{"static-sys", "dynamic-sys"},
+		DynamicBoundary: 1,
+		SystemReminder:  "<system-reminder>Today is 2026-11-25.</system-reminder>",
+		Tools:           []llm.ToolSchema{{Name: "Read", Description: "read file"}},
+	}
+	ctx := llm.WithPromptPrefix(context.Background(), prefix)
+	head := []llm.Message{llm.UserText("hello"), asstText("hi")}
+
+	got, err := ProviderSummarizer(p, 8000, false)(ctx, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "Summary:\nCACHED" {
+		t.Fatalf("got %q, want %q", got, "Summary:\nCACHED")
+	}
+	if len(p.reqs) != 1 {
+		t.Fatalf("calls=%d, want 1", len(p.reqs))
+	}
+	req := p.reqs[0]
+	if req.Thinking != "" {
+		t.Fatalf("prefix-preserving summary must inherit provider thinking mode, got %q", req.Thinking)
+	}
+	if req.DynamicBoundary != 1 || len(req.System) != 2 || req.System[0] != "static-sys" || req.System[1] != "dynamic-sys" {
+		t.Fatalf("system/boundary mismatch: system=%v boundary=%d", req.System, req.DynamicBoundary)
+	}
+	if len(req.Tools) != 1 || req.Tools[0].Name != "Read" {
+		t.Fatalf("tools mismatch: %+v", req.Tools)
+	}
+	if len(req.Messages) != 4 {
+		t.Fatalf("want [SystemReminder, hello, hi, compactPrompt], got %d msgs", len(req.Messages))
+	}
+	if req.Messages[0].Text() != prefix.SystemReminder {
+		t.Fatalf("msg[0]=%q, want SystemReminder", req.Messages[0].Text())
+	}
+	if req.Messages[1].Text() != "hello" || req.Messages[2].Text() != "hi" {
+		t.Fatalf("head not preserved after reminder: %+v", req.Messages[1:3])
+	}
+	if !strings.Contains(req.Messages[3].Text(), "CRITICAL: Respond with TEXT ONLY") {
+		t.Fatal("compactPrompt must be the last message")
+	}
+}
+
+func TestProviderSummarizerFallsBackOnToolUse(t *testing.T) {
+	// Call 1 (with prefix): model ignores no-tools preamble and emits text + tool_use.
+	// Call 2 (fallback): tool-free summarySystemPrompt with thinking disabled succeeds.
+	p := &scriptedSummaryProvider{
+		turns: [][]llm.StreamEvent{
+			{
+				{Type: llm.SETextDelta, Text: "Let me check that file first."},
+				{Type: llm.SEToolUseStart, ToolID: "t1", ToolName: "Read"},
+				{Type: llm.SEToolInputJSON, Text: `{"path":"a.go"}`},
+				{Type: llm.SEMessageStop},
+			},
+			{
+				{Type: llm.SETextDelta, Text: "<summary>FALLBACK_OK</summary>"},
+				{Type: llm.SEMessageStop},
+			},
+		},
+	}
+	ctx := llm.WithPromptPrefix(context.Background(), llm.PromptPrefix{
+		System: []string{"parent-sys"},
+		Tools:  []llm.ToolSchema{{Name: "Read"}},
+	})
+	got, err := ProviderSummarizer(p, 8000, false)(ctx, []llm.Message{llm.UserText("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "Summary:\nFALLBACK_OK" {
+		t.Fatalf("got %q, want %q", got, "Summary:\nFALLBACK_OK")
+	}
+	if len(p.reqs) != 2 {
+		t.Fatalf("calls=%d, want 2 (prefix attempt + fallback)", len(p.reqs))
+	}
+	if len(p.reqs[0].Tools) != 1 || p.reqs[0].Thinking != "" {
+		t.Fatalf("call 1 should carry prefix tools & default thinking: %+v", p.reqs[0])
+	}
+	if len(p.reqs[1].Tools) != 0 || p.reqs[1].Thinking != "disabled" || p.reqs[1].System[0] != summarySystemPrompt {
+		t.Fatalf("call 2 should be tool-free fallback: system=%v tools=%v thinking=%q", p.reqs[1].System, p.reqs[1].Tools, p.reqs[1].Thinking)
+	}
+}
+
+func TestProviderSummarizerFallsBackOnEmptySummary(t *testing.T) {
+	// Call 1 emits only <analysis>...</analysis> (empty after formatCompactSummary).
+	p := &scriptedSummaryProvider{
+		turns: [][]llm.StreamEvent{
+			{
+				{Type: llm.SETextDelta, Text: "<analysis>scratch only</analysis>"},
+				{Type: llm.SEMessageStop},
+			},
+			{
+				{Type: llm.SETextDelta, Text: "<summary>RECOVERED</summary>"},
+				{Type: llm.SEMessageStop},
+			},
+		},
+	}
+	ctx := llm.WithPromptPrefix(context.Background(), llm.PromptPrefix{System: []string{"parent-sys"}})
+	got, err := ProviderSummarizer(p, 8000, true)(ctx, []llm.Message{llm.UserText("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "Summary:\nRECOVERED" {
+		t.Fatalf("got %q, want %q", got, "Summary:\nRECOVERED")
+	}
+	if len(p.reqs) != 2 {
+		t.Fatalf("calls=%d, want 2", len(p.reqs))
+	}
+}
+
+func TestProviderSummarizerFallsBackOnPersistentOverflow(t *testing.T) {
+	// Single-group head cannot be truncated; prefix-preserving call overflows,
+	// so summarizer drops system+tools and succeeds on the minimal fallback.
+	p := &scriptedSummaryProvider{
+		errors: []error{errors.New("prompt is too long"), nil},
+		turns: [][]llm.StreamEvent{
+			nil,
+			{
+				{Type: llm.SETextDelta, Text: "<summary>SHED_PREFIX</summary>"},
+				{Type: llm.SEMessageStop},
+			},
+		},
+	}
+	ctx := llm.WithPromptPrefix(context.Background(), llm.PromptPrefix{
+		System: []string{"huge-system"},
+		Tools:  []llm.ToolSchema{{Name: "Read"}},
+	})
+	got, err := ProviderSummarizer(p, 8000, false)(ctx, []llm.Message{llm.UserText("single-group")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "Summary:\nSHED_PREFIX" {
+		t.Fatalf("got %q, want %q", got, "Summary:\nSHED_PREFIX")
+	}
+	if len(p.reqs) != 2 || len(p.reqs[1].Tools) != 0 || p.reqs[1].System[0] != summarySystemPrompt {
+		t.Fatalf("expected fallback after single-group overflow, reqs=%d", len(p.reqs))
+	}
+}
+
+func TestProviderSummarizerWithPrefixDoesNotDoubleRetryNonOverflowError(t *testing.T) {
+	p := &captureProvider{reply: "x", failN: 99, failErr: errors.New("backend unreachable")}
+	ctx := llm.WithPromptPrefix(context.Background(), llm.PromptPrefix{System: []string{"parent-sys"}})
+	if _, err := ProviderSummarizer(p, 0, false)(ctx, []llm.Message{llm.UserText("hi")}); err == nil {
+		t.Fatal("expected error to surface")
+	}
+	if len(p.reqs) != maxStreamingRetries {
+		t.Fatalf("want %d stream attempts (no extra fallback retries on non-overflow), got %d", maxStreamingRetries, len(p.reqs))
+	}
+}
